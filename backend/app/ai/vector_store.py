@@ -1,0 +1,381 @@
+
+"""
+ChromaDB vector store for PrepPilot AI.
+
+Active collection:
+    preppilot_knowledge_minilm
+
+Legacy collection:
+    preppilot_knowledge
+
+The legacy collection is preserved. Its documents and metadata
+are copied into the new collection and re-embedded using the
+local sentence-transformers model.
+
+This avoids mixing vectors from different embedding models.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from functools import lru_cache
+from typing import Any
+
+import chromadb
+from chromadb.config import Settings as ChromaSettings
+
+from app.config import get_settings
+from app.ingestion.chunker import DocumentChunk
+
+logger = logging.getLogger(__name__)
+
+COLLECTION_NAME = "preppilot_knowledge_minilm"
+LEGACY_COLLECTION_NAME = "preppilot_knowledge"
+
+
+class PrepPilotEmbeddingFunction:
+    """
+    Custom ChromaDB embedding function.
+
+    ChromaDB uses this function for both document and query
+    embeddings.
+    """
+
+    def __init__(self) -> None:
+        self._provider = None
+
+    def _get_provider(self):
+        if self._provider is None:
+            from app.ai.embeddings import get_embedding_provider
+
+            self._provider = get_embedding_provider()
+
+        return self._provider
+
+    def __call__(self, input: list[str]) -> list[list[float]]:
+        return self._get_provider().embed_texts(input)
+
+
+class VectorStore:
+    """Persistent ChromaDB vector store."""
+
+    def __init__(self, persist_path: str) -> None:
+        self._client = chromadb.PersistentClient(
+            path=persist_path,
+            settings=ChromaSettings(
+                anonymized_telemetry=False,
+            ),
+        )
+
+        self._ef = PrepPilotEmbeddingFunction()
+
+        self._collection = self._client.get_or_create_collection(
+            name=COLLECTION_NAME,
+            embedding_function=self._ef,
+            metadata={"hnsw:space": "cosine"},
+        )
+
+        logger.info(
+            "VectorStore ready. Collection '%s' contains %d documents.",
+            COLLECTION_NAME,
+            self._collection.count(),
+        )
+
+        self._migrate_legacy_collection()
+
+    def _migrate_legacy_collection(self) -> None:
+        """
+        Copy existing documents from the old collection.
+
+        Original documents and metadata are retained.
+        The new collection generates fresh local embeddings.
+        The old collection is never deleted.
+        """
+
+        try:
+            old_collection = self._client.get_collection(
+                name=LEGACY_COLLECTION_NAME,
+            )
+        except Exception:
+            logger.info(
+                "No legacy collection '%s' found. Migration skipped.",
+                LEGACY_COLLECTION_NAME,
+            )
+            return
+
+        old_count = old_collection.count()
+
+        if old_count == 0:
+            logger.info("Legacy collection is empty. Migration skipped.")
+            return
+
+        logger.info(
+            "Checking legacy collection migration: %d documents found.",
+            old_count,
+        )
+
+        batch_size = 50
+        migrated = 0
+        skipped = 0
+
+        for offset in range(0, old_count, batch_size):
+            old_data = old_collection.get(
+                limit=batch_size,
+                offset=offset,
+                include=["documents", "metadatas"],
+            )
+
+            ids = old_data.get("ids", [])
+            documents = old_data.get("documents", [])
+            metadatas = old_data.get("metadatas", [])
+
+            if not ids or not documents:
+                continue
+
+            existing = self._collection.get(
+                ids=ids,
+                include=[],
+            )
+
+            existing_ids = set(existing.get("ids", []))
+
+            new_ids = []
+            new_documents = []
+            new_metadatas = []
+
+            for index, document_id in enumerate(ids):
+                if document_id in existing_ids:
+                    skipped += 1
+                    continue
+
+                document = documents[index]
+
+                if not document:
+                    continue
+
+                metadata = (
+                    metadatas[index]
+                    if index < len(metadatas) and metadatas[index]
+                    else {"source": "legacy_migration"}
+                )
+
+                new_ids.append(document_id)
+                new_documents.append(document)
+                new_metadatas.append(metadata)
+
+            if new_ids:
+                self._collection.add(
+                    ids=new_ids,
+                    documents=new_documents,
+                    metadatas=new_metadatas,
+                )
+
+                migrated += len(new_ids)
+
+        logger.info(
+            "Legacy migration finished. Migrated: %d, Already present: %d, "
+            "New collection total: %d.",
+            migrated,
+            skipped,
+            self._collection.count(),
+        )
+
+    def add_chunks(
+        self,
+        chunks: list[DocumentChunk],
+        batch_size: int = 50,
+    ) -> dict[str, int]:
+        """Add document chunks while skipping existing IDs."""
+
+        if not chunks:
+            return {"added": 0, "skipped": 0}
+
+        all_ids = [chunk.chunk_id for chunk in chunks]
+
+        existing = self._collection.get(
+            ids=all_ids,
+            include=[],
+        )
+
+        existing_ids = set(existing.get("ids", []))
+
+        new_chunks = [
+            chunk
+            for chunk in chunks
+            if chunk.chunk_id not in existing_ids
+        ]
+
+        skipped = len(chunks) - len(new_chunks)
+        added = 0
+
+        for index in range(0, len(new_chunks), batch_size):
+            batch = new_chunks[index:index + batch_size]
+
+            self._collection.add(
+                ids=[chunk.chunk_id for chunk in batch],
+                documents=[chunk.text for chunk in batch],
+                metadatas=[chunk.to_metadata() for chunk in batch],
+            )
+
+            added += len(batch)
+
+        logger.info(
+            "VectorStore add completed. Added: %d, skipped: %d.",
+            added,
+            skipped,
+        )
+
+        return {
+            "added": added,
+            "skipped": skipped,
+        }
+
+    def delete_source(self, source: str) -> int:
+        """Delete chunks belonging to a particular source."""
+
+        result = self._collection.get(
+            where={"source": source},
+            include=[],
+        )
+
+        ids = result.get("ids", [])
+
+        if ids:
+            self._collection.delete(ids=ids)
+
+        logger.info(
+            "Deleted %d chunks from source '%s'.",
+            len(ids),
+            source,
+        )
+
+        return len(ids)
+
+    def query(
+        self,
+        query_text: str,
+        n_results: int = 5,
+        where: dict | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search documents using local semantic embeddings."""
+
+        count = self._collection.count()
+
+        if count == 0:
+            return []
+
+        n_results = min(n_results, count)
+
+        kwargs: dict[str, Any] = {
+            "query_texts": [query_text],
+            "n_results": n_results,
+            "include": [
+                "documents",
+                "metadatas",
+                "distances",
+            ],
+        }
+
+        if where:
+            kwargs["where"] = where
+
+        result = self._collection.query(**kwargs)
+
+        documents = result.get("documents", [[]])[0]
+        metadatas = result.get("metadatas", [[]])[0]
+        distances = result.get("distances", [[]])[0]
+
+        hits = []
+
+        for document, metadata, distance in zip(
+            documents,
+            metadatas,
+            distances,
+        ):
+            relevance = max(
+                0.0,
+                1.0 - (distance / 2.0),
+            )
+
+            hits.append(
+                {
+                    "text": document,
+                    "metadata": metadata,
+                    "distance": distance,
+                    "relevance_score": round(relevance, 4),
+                }
+            )
+
+        return hits
+
+    def stats(self) -> dict[str, Any]:
+        """Return collection statistics."""
+
+        count = self._collection.count()
+        sources: dict[str, int] = {}
+
+        if count > 0:
+            result = self._collection.get(
+                include=["metadatas"],
+                limit=min(count, 2000),
+            )
+
+            for metadata in result.get("metadatas", []):
+                metadata = metadata or {}
+                source = metadata.get("source", "unknown")
+
+                sources[source] = sources.get(source, 0) + 1
+
+        return {
+            "total_chunks": count,
+            "collection_name": COLLECTION_NAME,
+            "embedding_provider": "local_sentence_transformers",
+            "embedding_model": "all-MiniLM-L6-v2",
+            "chunks_by_source": sources,
+        }
+
+
+@lru_cache(maxsize=1)
+def get_vector_store() -> VectorStore:
+    """Return the cached vector store singleton."""
+
+    settings = get_settings()
+
+    return VectorStore(
+        persist_path=settings.chroma_persist_path,
+    )
+
+
+async def add_chunks_async(
+    chunks: list[DocumentChunk],
+) -> dict[str, int]:
+    store = get_vector_store()
+
+    return await asyncio.to_thread(
+        store.add_chunks,
+        chunks,
+    )
+
+
+async def query_async(
+    query_text: str,
+    n_results: int = 5,
+    where: dict | None = None,
+) -> list[dict[str, Any]]:
+    store = get_vector_store()
+
+    return await asyncio.to_thread(
+        store.query,
+        query_text,
+        n_results,
+        where,
+    )
+
+
+async def get_stats_async() -> dict[str, Any]:
+    store = get_vector_store()
+
+    return await asyncio.to_thread(
+        store.stats,
+    )

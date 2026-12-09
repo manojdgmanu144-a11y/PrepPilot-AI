@@ -1,0 +1,46 @@
+﻿# ============================================================
+# PrepPilot AI — .gitignore
+# ============================================================
+
+# --- Credentials and secrets ---
+**/.env
+!**/.env.example
+
+# --- Python ---
+backend/venv/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/**/*.pyc
+backend/**/*.pyo
+backend/.pytest_cache/
+backend/.mypy_cache/
+backend/*.egg-info/
+backend/dist/
+backend/build/
+
+# --- Database (SQLite) ---
+backend/*.db
+backend/*.sqlite3
+
+# --- Uploaded files (never commit user resumes) ---
+backend/uploads/
+backend/chroma_db/
+
+# --- Node / Frontend ---
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# --- IDE and OS ---
+.vscode/
+.idea/
+*.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.log
+
+# --- Docs screenshots ---
+docs/screenshots/
+
+*.code-workspace
