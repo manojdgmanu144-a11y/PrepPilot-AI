@@ -1,15 +1,28 @@
+
 """
 Async database engine, session factory, and dependency helper.
 """
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    create_async_engine,
+    AsyncSession,
+    async_sessionmaker,
+)
 from app.config import get_settings
 
 settings = get_settings()
 
+# Use SQLite-specific arguments only for local SQLite development.
+connect_args = (
+    {"check_same_thread": False}
+    if settings.database_url.startswith("sqlite")
+    else {}
+)
+
 engine = create_async_engine(
     settings.database_url,
     echo=settings.is_development,
-    connect_args={"check_same_thread": False},
+    connect_args=connect_args,
+    pool_pre_ping=True,
 )
 
 AsyncSessionLocal = async_sessionmaker(
@@ -36,7 +49,6 @@ async def get_db() -> AsyncSession:
 
 async def init_db() -> None:
     """Create all tables (called at startup)."""
-    # Import all models so SQLAlchemy discovers them before create_all
     from app.models import user, session, question, evaluation, roadmap  # noqa: F401
     from app.models.base import Base
 
