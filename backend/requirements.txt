@@ -1,4 +1,6 @@
 # Web framework
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.6.0+cpu
 fastapi==0.111.1
 uvicorn[standard]==0.30.1
 
