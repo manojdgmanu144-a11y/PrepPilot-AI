@@ -82,7 +82,7 @@ class VectorStore:
             self._collection.count(),
         )
 
-        self._migrate_legacy_collection()
+        # self._migrate_legacy_collection()
 
     def _migrate_legacy_collection(self) -> None:
         """
