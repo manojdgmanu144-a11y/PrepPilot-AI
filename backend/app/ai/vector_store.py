@@ -374,8 +374,8 @@ async def query_async(
 
 
 async def get_stats_async() -> dict[str, Any]:
-    store = get_vector_store()
+    def _load_and_get_stats() -> dict[str, Any]:
+        store = get_vector_store()
+        return store.stats()
 
-    return await asyncio.to_thread(
-        store.stats,
-    )
+    return await asyncio.to_thread(_load_and_get_stats)
