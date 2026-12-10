@@ -3,28 +3,32 @@
 Embedding service for PrepPilot AI.
 
 Text generation: IBM watsonx.ai Granite 4 H Small.
-Embeddings: sentence-transformers all-MiniLM-L6-v2.
+Embeddings: ChromaDB ONNX MiniLM all-MiniLM-L6-v2.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+
+from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "all-MiniLM-L6-v2"
 
-MODEL_CACHE = (
-    Path.home()
-    / ".cache"
-    / "huggingface"
-    / "hub"
-    / "models--sentence-transformers--all-MiniLM-L6-v2"
-    / "snapshots"
+# backend/app/ai/embeddings.py -> backend/
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+MODEL_DIR = (
+    BACKEND_DIR
+    / "models"
+    / "onnx"
+    / MODEL_NAME
 )
 
 
@@ -39,66 +43,36 @@ class EmbeddingProvider(Protocol):
     def model_name(self) -> str:
         ...
 
-    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+    def embed_texts(
+        self,
+        texts: list[str],
+    ) -> list[list[float]]:
         ...
 
 
+class _ProjectONNXMiniLM(ONNXMiniLM_L6_V2):
+    """Use a project-local directory for the ONNX model."""
+
+    DOWNLOAD_PATH = MODEL_DIR
+
+
 class LocalEmbeddingProvider:
-    """Local embeddings using the MiniLM model."""
+    """Local MiniLM embeddings using ONNX Runtime."""
 
     def __init__(self) -> None:
-        from sentence_transformers import SentenceTransformer
+        logger.info(
+            "Initializing ONNX MiniLM model. Model directory: %s",
+            MODEL_DIR,
+        )
 
-        complete_snapshots = []
+        self._embedding_function = _ProjectONNXMiniLM()
+        self._lock = threading.Lock()
 
-        if MODEL_CACHE.exists():
-            snapshots = [
-                folder
-                for folder in MODEL_CACHE.iterdir()
-                if folder.is_dir()
-            ]
-
-            complete_snapshots = [
-                folder
-                for folder in snapshots
-                if (folder / "modules.json").is_file()
-                and (folder / "config.json").is_file()
-                and (
-                    (folder / "model.safetensors").is_file()
-                    or (folder / "pytorch_model.bin").is_file()
-                )
-            ]
-
-        if complete_snapshots:
-            model_path = complete_snapshots[0]
-
-            logger.info(
-                "Loading MiniLM from cache: %s",
-                model_path,
-            )
-
-            self._model = SentenceTransformer(
-                str(model_path),
-                local_files_only=True,
-                device="cpu",
-            )
-
-        else:
-            logger.info(
-                "MiniLM cache not found. Downloading public model: %s",
-                MODEL_NAME,
-            )
-
-            self._model = SentenceTransformer(
-                f"sentence-transformers/{MODEL_NAME}",
-                device="cpu",
-            )
-
-        logger.info("Local MiniLM model loaded successfully.")
+        logger.info("ONNX MiniLM provider initialized.")
 
     @property
     def provider_name(self) -> str:
-        return "local_sentence_transformers"
+        return "local_onnx_minilm"
 
     @property
     def model_name(self) -> str:
@@ -112,20 +86,20 @@ class LocalEmbeddingProvider:
         if not texts:
             return []
 
-        embeddings = self._model.encode(
-            texts,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-        )
+        # Protect first-time model download and inference.
+        with self._lock:
+            embeddings = self._embedding_function(texts)
 
-        return embeddings.tolist()
+        return [
+            [float(value) for value in embedding]
+            for embedding in embeddings
+        ]
 
 
 @lru_cache(maxsize=1)
 def get_embedding_provider() -> EmbeddingProvider:
     logger.info(
-        "Using local embeddings: sentence-transformers/%s",
+        "Using ONNX embeddings: %s",
         MODEL_NAME,
     )
 
@@ -135,6 +109,9 @@ def get_embedding_provider() -> EmbeddingProvider:
 async def embed_texts_async(
     texts: list[str],
 ) -> list[list[float]]:
+
+    if not texts:
+        return []
 
     provider = get_embedding_provider()
 
