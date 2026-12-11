@@ -9,8 +9,8 @@ Legacy collection:
     preppilot_knowledge
 
 The legacy collection is preserved. Its documents and metadata
-are copied into the new collection and re-embedded using the
-local sentence-transformers model.
+can be copied into the new collection and re-embedded using the
+configured local embedding model.
 
 This avoids mixing vectors from different embedding models.
 """
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from functools import lru_cache
+import threading
 from typing import Any
 
 import chromadb
@@ -44,12 +44,15 @@ class PrepPilotEmbeddingFunction:
 
     def __init__(self) -> None:
         self._provider = None
+        self._provider_lock = threading.Lock()
 
     def _get_provider(self):
         if self._provider is None:
-            from app.ai.embeddings import get_embedding_provider
+            with self._provider_lock:
+                if self._provider is None:
+                    from app.ai.embeddings import get_embedding_provider
 
-            self._provider = get_embedding_provider()
+                    self._provider = get_embedding_provider()
 
         return self._provider
 
@@ -82,6 +85,7 @@ class VectorStore:
             self._collection.count(),
         )
 
+        # Legacy migration is intentionally disabled during startup.
         # self._migrate_legacy_collection()
 
     def _migrate_legacy_collection(self) -> None:
@@ -330,21 +334,34 @@ class VectorStore:
         return {
             "total_chunks": count,
             "collection_name": COLLECTION_NAME,
-            "embedding_provider": "local_sentence_transformers",
+            "embedding_provider": "local",
             "embedding_model": "all-MiniLM-L6-v2",
             "chunks_by_source": sources,
         }
 
 
-@lru_cache(maxsize=1)
+# Thread-safe VectorStore singleton.
+_vector_store_instance: VectorStore | None = None
+_vector_store_lock = threading.Lock()
+
+
 def get_vector_store() -> VectorStore:
-    """Return the cached vector store singleton."""
+    """Return one shared, thread-safe vector store instance."""
 
-    settings = get_settings()
+    global _vector_store_instance
 
-    return VectorStore(
-        persist_path=settings.chroma_persist_path,
-    )
+    if _vector_store_instance is None:
+        with _vector_store_lock:
+            if _vector_store_instance is None:
+                settings = get_settings()
+
+                logger.info("Initializing PrepPilot ChromaDB vector store.")
+
+                _vector_store_instance = VectorStore(
+                    persist_path=settings.chroma_persist_path,
+                )
+
+    return _vector_store_instance
 
 
 async def add_chunks_async(
