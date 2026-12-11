@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import time
 
+
 from fastapi import APIRouter, HTTPException, status
 
 from app.schemas.knowledge_schemas import (
@@ -92,20 +93,33 @@ async def search_knowledge_base(
 ) -> KnowledgeSearchResponse:
     try:
         from app.services.rag_service import retrieve_context
+
+        logger.info(
+            "[KNOWLEDGE_SEARCH] Starting retrieval for query: %r",
+            payload.query,
+        )
+
         result = await retrieve_context(
             query=payload.query,
             job_role=payload.job_role,
             question_type=payload.question_type,
             n_results=payload.n_results,
         )
+
+        logger.info(
+            "[KNOWLEDGE_SEARCH] Initial retrieval completed. grounded=%s",
+            result.get("retrieval_grounded", False),
+        )
+
     except Exception as exc:
-        logger.error("Knowledge search failed: %s", exc, exc_info=True)
+        logger.exception("[KNOWLEDGE_SEARCH] Initial retrieval failed.")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Search failed: {exc}",
-        )
+        ) from exc
 
-    # Also get the raw hits for the response
+    # Also get the raw hits for the response.
     hits = []
 
     if result.get("retrieval_grounded"):
@@ -116,6 +130,12 @@ async def search_knowledge_base(
             where = _build_where_filter(
                 payload.job_role,
                 payload.question_type,
+            )
+
+            logger.info(
+                "[KNOWLEDGE_SEARCH] Fetching raw hits. n_results=%s, filter=%s",
+                payload.n_results,
+                where,
             )
 
             raw_hits = await query_async(
@@ -132,8 +152,18 @@ async def search_knowledge_base(
                 )
                 for h in raw_hits
             ]
+
+            logger.info(
+                "[KNOWLEDGE_SEARCH] Raw search completed. hits=%d",
+                len(hits),
+            )
+
         except Exception:
-            pass  # graceful degradation
+            # Preserve graceful degradation, but never hide the real error.
+            logger.exception(
+                "[KNOWLEDGE_SEARCH] Raw hit retrieval failed. "
+                "Returning available retrieval metadata."
+            )
 
     sources = [
         SourceCitation(

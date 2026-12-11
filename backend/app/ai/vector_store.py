@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import platform
 import threading
 import time
 from typing import Any
@@ -67,8 +69,22 @@ class VectorStore:
     def __init__(self, persist_path: str) -> None:
         logger.info("[VECTOR_STORE] Starting ChromaDB initialization.")
 
+        logger.info(
+            "[VECTOR_STORE] Runtime: Python=%s, Platform=%s, Architecture=%s",
+            platform.python_version(),
+            platform.platform(),
+            platform.machine(),
+        )
+
+        logger.info(
+            "[VECTOR_STORE] Persistence path: %s | Exists: %s",
+            persist_path,
+            os.path.isdir(persist_path),
+        )
+
         try:
             logger.info("[VECTOR_STORE] Creating PersistentClient.")
+            client_start = time.perf_counter()
 
             self._client = chromadb.PersistentClient(
                 path=persist_path,
@@ -77,7 +93,10 @@ class VectorStore:
                 ),
             )
 
-            logger.info("[VECTOR_STORE] PersistentClient created.")
+            logger.info(
+                "[VECTOR_STORE] PersistentClient created successfully in %.2f seconds.",
+                time.perf_counter() - client_start,
+            )
 
             self._ef = PrepPilotEmbeddingFunction()
 
