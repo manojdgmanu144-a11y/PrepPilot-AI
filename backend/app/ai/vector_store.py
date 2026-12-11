@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from typing import Any
 
 import chromadb
@@ -64,29 +65,50 @@ class VectorStore:
     """Persistent ChromaDB vector store."""
 
     def __init__(self, persist_path: str) -> None:
-        self._client = chromadb.PersistentClient(
-            path=persist_path,
-            settings=ChromaSettings(
-                anonymized_telemetry=False,
-            ),
-        )
+        logger.info("[VECTOR_STORE] Starting ChromaDB initialization.")
 
-        self._ef = PrepPilotEmbeddingFunction()
+        try:
+            logger.info("[VECTOR_STORE] Creating PersistentClient.")
 
-        self._collection = self._client.get_or_create_collection(
-            name=COLLECTION_NAME,
-            embedding_function=self._ef,
-            metadata={"hnsw:space": "cosine"},
-        )
+            self._client = chromadb.PersistentClient(
+                path=persist_path,
+                settings=ChromaSettings(
+                    anonymized_telemetry=False,
+                ),
+            )
 
-        logger.info(
-            "VectorStore ready. Collection '%s' contains %d documents.",
-            COLLECTION_NAME,
-            self._collection.count(),
-        )
+            logger.info("[VECTOR_STORE] PersistentClient created.")
 
-        # Legacy migration is intentionally disabled during startup.
-        # self._migrate_legacy_collection()
+            self._ef = PrepPilotEmbeddingFunction()
+
+            logger.info(
+                "[VECTOR_STORE] Opening collection: %s",
+                COLLECTION_NAME,
+            )
+
+            self._collection = self._client.get_or_create_collection(
+                name=COLLECTION_NAME,
+                embedding_function=self._ef,
+                metadata={"hnsw:space": "cosine"},
+            )
+
+            logger.info("[VECTOR_STORE] Collection opened.")
+
+            count = self._collection.count()
+
+            logger.info(
+                "[VECTOR_STORE] Initialization complete. "
+                "Collection=%s, documents=%d",
+                COLLECTION_NAME,
+                count,
+            )
+
+            # Legacy migration is intentionally disabled during startup.
+            # self._migrate_legacy_collection()
+
+        except Exception:
+            logger.exception("[VECTOR_STORE] Initialization failed.")
+            raise
 
     def _migrate_legacy_collection(self) -> None:
         """
@@ -314,30 +336,56 @@ class VectorStore:
         return hits
 
     def stats(self) -> dict[str, Any]:
-        """Return collection statistics."""
+        """Return collection statistics with diagnostic logging."""
 
-        count = self._collection.count()
-        sources: dict[str, int] = {}
+        started = time.perf_counter()
 
-        if count > 0:
-            result = self._collection.get(
-                include=["metadatas"],
-                limit=min(count, 2000),
+        try:
+            logger.info("[VECTOR_STATS] Starting collection count.")
+
+            count = self._collection.count()
+
+            logger.info(
+                "[VECTOR_STATS] Collection count completed: %d",
+                count,
             )
 
-            for metadata in result.get("metadatas", []):
-                metadata = metadata or {}
-                source = metadata.get("source", "unknown")
+            sources: dict[str, int] = {}
 
-                sources[source] = sources.get(source, 0) + 1
+            if count > 0:
+                logger.info("[VECTOR_STATS] Reading collection metadata.")
 
-        return {
-            "total_chunks": count,
-            "collection_name": COLLECTION_NAME,
-            "embedding_provider": "local",
-            "embedding_model": "all-MiniLM-L6-v2",
-            "chunks_by_source": sources,
-        }
+                result = self._collection.get(
+                    include=["metadatas"],
+                    limit=min(count, 2000),
+                )
+
+                logger.info("[VECTOR_STATS] Metadata retrieval completed.")
+
+                for metadata in result.get("metadatas", []):
+                    metadata = metadata or {}
+                    source = metadata.get("source", "unknown")
+
+                    sources[source] = sources.get(source, 0) + 1
+
+            elapsed = time.perf_counter() - started
+
+            logger.info(
+                "[VECTOR_STATS] Completed successfully in %.3f seconds.",
+                elapsed,
+            )
+
+            return {
+                "total_chunks": count,
+                "collection_name": COLLECTION_NAME,
+                "embedding_provider": "local",
+                "embedding_model": "all-MiniLM-L6-v2",
+                "chunks_by_source": sources,
+            }
+
+        except Exception:
+            logger.exception("[VECTOR_STATS] Statistics retrieval failed.")
+            raise
 
 
 # Thread-safe VectorStore singleton.
@@ -355,7 +403,7 @@ def get_vector_store() -> VectorStore:
             if _vector_store_instance is None:
                 settings = get_settings()
 
-                logger.info("Initializing PrepPilot ChromaDB vector store.")
+                logger.info("[VECTOR_STORE] Initializing singleton.")
 
                 _vector_store_instance = VectorStore(
                     persist_path=settings.chroma_persist_path,
@@ -391,8 +439,31 @@ async def query_async(
 
 
 async def get_stats_async() -> dict[str, Any]:
+    started = time.perf_counter()
+
+    logger.info("[VECTOR_STATS] Async stats request received.")
+
     def _load_and_get_stats() -> dict[str, Any]:
+        logger.info("[VECTOR_STATS] Getting VectorStore instance.")
+
         store = get_vector_store()
+
+        logger.info("[VECTOR_STATS] VectorStore instance obtained.")
+
         return store.stats()
 
-    return await asyncio.to_thread(_load_and_get_stats)
+    try:
+        result = await asyncio.to_thread(_load_and_get_stats)
+
+        elapsed = time.perf_counter() - started
+
+        logger.info(
+            "[VECTOR_STATS] Async stats request completed in %.3f seconds.",
+            elapsed,
+        )
+
+        return result
+
+    except Exception:
+        logger.exception("[VECTOR_STATS] Async stats request failed.")
+        raise

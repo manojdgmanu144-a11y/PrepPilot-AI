@@ -1,3 +1,4 @@
+
 """
 Knowledge Base API endpoints.
 
@@ -6,12 +7,16 @@ POST /api/v1/knowledge/search     — Semantic search over the knowledge base
 GET  /api/v1/knowledge/stats      — Collection statistics
 """
 from __future__ import annotations
+
 import logging
+import time
+
 from fastapi import APIRouter, HTTPException, status
 
 from app.schemas.knowledge_schemas import (
     IngestRequest, IngestResponse, IngestDetail,
-    KnowledgeSearchRequest, KnowledgeSearchResponse, KnowledgeSearchResult, SourceCitation,
+    KnowledgeSearchRequest, KnowledgeSearchResponse,
+    KnowledgeSearchResult, SourceCitation,
     KnowledgeStatsResponse,
 )
 
@@ -63,6 +68,7 @@ async def ingest_knowledge_base(payload: IngestRequest) -> IngestResponse:
         f"{result.get('total_chunks_skipped', 0)} skipped across "
         f"{result.get('files_processed', 0)} files."
     )
+
     if result.get("errors"):
         message += f" {len(result['errors'])} error(s) occurred."
 
@@ -81,7 +87,9 @@ async def ingest_knowledge_base(payload: IngestRequest) -> IngestResponse:
     response_model=KnowledgeSearchResponse,
     summary="Semantic search over the knowledge base",
 )
-async def search_knowledge_base(payload: KnowledgeSearchRequest) -> KnowledgeSearchResponse:
+async def search_knowledge_base(
+    payload: KnowledgeSearchRequest,
+) -> KnowledgeSearchResponse:
     try:
         from app.services.rag_service import retrieve_context
         result = await retrieve_context(
@@ -99,12 +107,23 @@ async def search_knowledge_base(payload: KnowledgeSearchRequest) -> KnowledgeSea
 
     # Also get the raw hits for the response
     hits = []
+
     if result.get("retrieval_grounded"):
         try:
             from app.ai.vector_store import query_async
             from app.services.rag_service import _build_where_filter
-            where = _build_where_filter(payload.job_role, payload.question_type)
-            raw_hits = await query_async(payload.query, n_results=payload.n_results, where=where)
+
+            where = _build_where_filter(
+                payload.job_role,
+                payload.question_type,
+            )
+
+            raw_hits = await query_async(
+                payload.query,
+                n_results=payload.n_results,
+                where=where,
+            )
+
             hits = [
                 KnowledgeSearchResult(
                     text=h["text"],
@@ -142,18 +161,50 @@ async def search_knowledge_base(payload: KnowledgeSearchRequest) -> KnowledgeSea
     summary="Knowledge base statistics",
 )
 async def knowledge_stats() -> KnowledgeStatsResponse:
+    started_at = time.perf_counter()
+
+    logger.info("[KNOWLEDGE_STATS] Request received")
+
     try:
+        logger.info("[KNOWLEDGE_STATS] Importing vector store stats function")
+
         from app.ai.vector_store import get_stats_async
+
+        logger.info("[KNOWLEDGE_STATS] Calling get_stats_async")
+
         stats = await get_stats_async()
+
+        logger.info(
+            "[KNOWLEDGE_STATS] Vector stats retrieved: total_chunks=%s",
+            stats.get("total_chunks", 0),
+        )
+
+        response = KnowledgeStatsResponse(
+            total_chunks=stats.get("total_chunks", 0),
+            collection_name=stats.get("collection_name", ""),
+            chunks_by_source=stats.get("chunks_by_source", {}),
+            knowledge_base_ready=stats.get("total_chunks", 0) > 0,
+        )
+
+        elapsed = time.perf_counter() - started_at
+
+        logger.info(
+            "[KNOWLEDGE_STATS] Request completed successfully in %.3f seconds",
+            elapsed,
+        )
+
+        return response
+
     except Exception as exc:
-        logger.error("Stats failed: %s", exc, exc_info=True)
+        elapsed = time.perf_counter() - started_at
+
+        logger.exception(
+            "[KNOWLEDGE_STATS] Request failed after %.3f seconds: %s",
+            elapsed,
+            exc,
+        )
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Could not retrieve stats: {exc}",
-        )
-    return KnowledgeStatsResponse(
-        total_chunks=stats.get("total_chunks", 0),
-        collection_name=stats.get("collection_name", ""),
-        chunks_by_source=stats.get("chunks_by_source", {}),
-        knowledge_base_ready=stats.get("total_chunks", 0) > 0,
-    )
+        ) from exc
