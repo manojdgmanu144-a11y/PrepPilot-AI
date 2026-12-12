@@ -44,3 +44,8 @@ Thumbs.db
 docs/screenshots/
 
 *.code-workspace
+
+# Include existing databases as Railway deployment seeds
+!backend/preppilot.db
+!backend/chroma_db/
+!backend/chroma_db/**

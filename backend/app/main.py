@@ -1,64 +1,63 @@
+﻿"""
+PrepPilot AI - FastAPI application entry point.
+Serves the React frontend and backend APIs from one application.
 """
-PrepPilot AI – FastAPI application entry point.
 
-Start the server:
-    uvicorn app.main:app --reload --port 8000
-"""
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
+from pathlib import Path
+
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 
 from app.config import get_settings
 from app.database import init_db
 from app.api.v1.router import router as v1_router
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(name)s – %(message)s",
+    format="%(asctime)s  %(levelname)-8s  %(name)s - %(message)s",
 )
-logger = logging.getLogger("preppilot")
 
+logger = logging.getLogger("preppilot")
 settings = get_settings()
 
+BASE_DIR = Path(__file__).resolve().parent.parent
+LOCAL_FRONTEND_DIST = BASE_DIR.parent / "frontend" / "dist"
+DOCKER_FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
-# ---------------------------------------------------------------------------
-# Lifespan (startup / shutdown)
-# ---------------------------------------------------------------------------
+FRONTEND_DIST = (
+    DOCKER_FRONTEND_DIST
+    if DOCKER_FRONTEND_DIST.is_dir()
+    else LOCAL_FRONTEND_DIST
+)
+FRONTEND_INDEX = FRONTEND_DIST / "index.html"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # ── Startup ──────────────────────────────────────────────────────────
-    logger.info("PrepPilot AI backend starting …")
+    logger.info("PrepPilot AI backend starting...")
 
     if settings.ai_mock_mode:
         logger.warning(
-            "⚠️  AI_MOCK_MODE=true — All AI responses are static mocks. "
-            "Set AI_MOCK_MODE=false and configure IBM credentials for real responses."
+            "AI_MOCK_MODE=true - AI responses are static mocks."
         )
     elif settings.watsonx_configured:
-        logger.info("✅  IBM watsonx.ai credentials detected.")
+        logger.info("IBM watsonx.ai credentials detected.")
     else:
         logger.warning(
-            "⚠️  IBM credentials not configured and AI_MOCK_MODE=false. "
-            "AI endpoints will return errors. Set WATSONX_API_KEY and WATSONX_PROJECT_ID."
+            "IBM credentials not configured and AI_MOCK_MODE=false."
         )
 
     await init_db()
-    logger.info("✅  Database tables created / verified.")
+    logger.info("Database tables created / verified.")
 
-    yield  # Application is running
+    yield
 
-    # ── Shutdown ─────────────────────────────────────────────────────────
     logger.info("PrepPilot AI backend shutting down.")
 
 
-# ---------------------------------------------------------------------------
-# App factory
-# ---------------------------------------------------------------------------
 app = FastAPI(
     title="PrepPilot AI",
     description=(
@@ -71,23 +70,31 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# ---------------------------------------------------------------------------
-# CORS
-# ---------------------------------------------------------------------------
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.frontend_url, "http://localhost:5173", "http://localhost:3000"],
+    allow_origins=[
+        settings.frontend_url,
+        "http://localhost:5173",
+        "http://localhost:3000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# ---------------------------------------------------------------------------
-# Global exception handler
-# ---------------------------------------------------------------------------
+
 @app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.error("Unhandled exception on %s: %s", request.url.path, exc, exc_info=True)
+async def global_exception_handler(
+    request: Request,
+    exc: Exception,
+) -> JSONResponse:
+    logger.error(
+        "Unhandled exception on %s: %s",
+        request.url.path,
+        exc,
+        exc_info=True,
+    )
+
     return JSONResponse(
         status_code=500,
         content={
@@ -97,16 +104,40 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
     )
 
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
+# Keep all existing backend API endpoints.
 app.include_router(v1_router)
 
 
 @app.get("/", include_in_schema=False)
-async def root() -> dict:
-    return {
-        "service": "PrepPilot AI Backend",
-        "version": "0.1.0",
-        "docs": "/docs",
-    }
+async def serve_frontend_root():
+    if not FRONTEND_INDEX.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail="Frontend build is not available.",
+        )
+
+    return FileResponse(FRONTEND_INDEX)
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_frontend_routes(full_path: str):
+    if not FRONTEND_INDEX.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail="Frontend build is not available.",
+        )
+
+    requested_file = (FRONTEND_DIST / full_path).resolve()
+    frontend_root = FRONTEND_DIST.resolve()
+
+    # Prevent paths from escaping the frontend build directory.
+    if not requested_file.is_relative_to(frontend_root):
+        raise HTTPException(status_code=404, detail="Not found")
+
+    # Serve existing assets and files.
+    if requested_file.is_file():
+        return FileResponse(requested_file)
+
+    # Fall back to React for client-side routes.
+    return FileResponse(FRONTEND_INDEX)
+
