@@ -60,47 +60,185 @@ def build_evaluation_prompt(
     experience_level: str,
     target_role: str,
 ) -> str:
-    # Truncate candidate answer to avoid huge prompts
+    """Build a calibrated, evidence-based interview evaluation prompt."""
+
     answer_excerpt = candidate_answer[:1200].strip()
 
-    return f"""You are PrepPilot AI, an expert technical interviewer and coach.
-Evaluate the following interview answer using a transparent rubric.
+    return f"""You are PrepPilot AI, an experienced technical interviewer
+and interview coach.
 
+Your task is to evaluate the candidate's actual submitted answer objectively.
+You must judge the answer using the question, role, and experience level.
+Do not assume the answer is correct. Do not give generic or default scores.
+
+INTERVIEW CONTEXT
 Question: {question}
 Question category: {question_type}
 Candidate experience level: {experience_level}
 Target role: {target_role}
 
-Candidate's answer:
+CANDIDATE ANSWER:
 \"\"\"
 {answer_excerpt}
 \"\"\"
 
-Scoring rubric (each dimension scored 0–10):
-- technical_correctness: Is the answer factually and technically accurate?
-- relevance: Does it directly address what was asked?
-- conceptual_understanding: Does the candidate demonstrate deep understanding, not just surface recall?
-- completeness: Are all important aspects covered?
-- communication_clarity: Is it clear, well-structured and easy to follow?
+SCORING RUBRIC
 
-Rules:
-1. Return ONLY a JSON object. No markdown, no explanation, no code fences.
-2. The object must have exactly these keys: "scores", "overall_score", "strengths", "weaknesses", "missing_concepts", "improved_answer", "verdict".
-3. "scores" is an object with the five rubric keys above, each a number 0-10.
-4. "overall_score" is the average of the five scores, rounded to one decimal place.
-5. "strengths" is a list of 1-3 short strings.
-6. "weaknesses" is a list of 1-3 short strings (empty list if none).
-7. "missing_concepts" is a list of concepts not covered (empty list if complete).
-8. "improved_answer" is a concise, well-structured model answer (max 300 words).
-9. "verdict" is one of: "excellent", "good", "needs_improvement", "incomplete".
-10. Be constructive and specific. Do not make personal remarks about the candidate.
-11. Scores reflect answer quality only — they do not predict hiring outcomes.
+Give each of the five evaluation dimensions an independent score
+from 0 to 10.
 
-Return only the JSON object (start your response with {{ ):
+Use the following scoring anchors:
+
+0-2: Very poor
+- Incorrect, irrelevant, or almost entirely missing.
+- Demonstrates little or no understanding.
+
+3-4: Below expectations
+- Shows limited understanding.
+- Contains major omissions, errors, or unclear explanations.
+
+5-6: Partially satisfactory
+- Contains some correct and relevant information.
+- Demonstrates basic understanding but misses important details.
+
+7-8: Good
+- Mostly accurate, relevant, and clearly explained.
+- Has only minor omissions or weaknesses.
+
+9-10: Excellent
+- Accurate, comprehensive, and clearly explained.
+- Demonstrates strong understanding with appropriate details
+  and examples where relevant.
+
+IMPORTANT SCORE CALIBRATION
+
+1. Use the entire 0-10 scale appropriately.
+2. A score of 5 is not a default, neutral, or fallback score.
+3. Never assign 5 to every dimension automatically.
+4. Do not copy the same score across dimensions without
+   independent evidence supporting each score.
+5. A technically correct but very short answer may receive
+   a reasonable technical correctness score but a lower
+   completeness score.
+6. An answer that repeats keywords without explaining them
+   must not receive a high conceptual understanding score.
+7. An answer that is irrelevant must receive a low relevance score,
+   even if it contains technically correct statements.
+8. Do not award points for concepts that are not present
+   in the candidate's answer.
+9. Evaluate the answer against the stated experience level.
+10. Do not expect advanced-level details from a beginner unless
+    those details are necessary to answer the question correctly.
+11. Do not inflate scores to make feedback appear encouraging.
+12. Do not reduce scores merely because the answer is concise
+    if it fully answers the question.
+
+EVALUATION DIMENSIONS
+
+1. technical_correctness:
+   Evaluate factual and technical accuracy.
+   Identify incorrect definitions, misleading claims,
+   and technical mistakes.
+
+2. relevance:
+   Evaluate whether the candidate directly answers the question.
+   Penalize unrelated content and failure to address the question.
+
+3. conceptual_understanding:
+   Evaluate whether the candidate demonstrates genuine
+   understanding of the underlying concept.
+   Distinguish explanation and reasoning from simple keyword
+   repetition or memorized definitions.
+
+4. completeness:
+   Evaluate whether the answer covers the important points
+   needed to answer the question at the candidate's level.
+   Identify significant missing concepts and explanations.
+
+5. communication_clarity:
+   Evaluate organization, readability, logical flow,
+   and whether the explanation is understandable.
+   Do not confuse a short answer with an unclear answer.
+
+FEEDBACK REQUIREMENTS
+
+- Strengths must identify specific things the candidate
+  actually explained correctly.
+- Weaknesses must identify specific errors or shortcomings.
+- Missing concepts must list important ideas absent
+  from the submitted answer.
+- Do not repeat generic feedback across different evaluations.
+- Do not invent strengths, weaknesses, or missing concepts.
+- The improved answer must directly answer the original question.
+- Keep the improved answer suitable for the candidate's
+  stated experience level.
+- Ensure the written feedback is consistent with the scores.
+
+OVERALL SCORE CALCULATION
+
+Calculate overall_score as:
+
+(
+  technical_correctness
+  + relevance
+  + conceptual_understanding
+  + completeness
+  + communication_clarity
+) / 5
+
+Round the result to exactly one decimal place.
+
+Do not guess the overall score.
+Do not calculate it using only some of the dimensions.
+
+VERDICT RULES
+
+Choose the verdict using the overall score:
+
+- 9.0 to 10.0: "excellent"
+- 7.0 to 8.9: "good"
+- 4.0 to 6.9: "needs_improvement"
+- 0.0 to 3.9: "incomplete"
+
+OUTPUT REQUIREMENTS
+
+Return ONLY one valid JSON object.
+Do not use Markdown code fences.
+Do not include introductory text or explanations outside the JSON.
+
+The object must contain exactly these keys:
+
+{{
+  "scores": {{
+    "technical_correctness": 0,
+    "relevance": 0,
+    "conceptual_understanding": 0,
+    "completeness": 0,
+    "communication_clarity": 0
+  }},
+  "overall_score": 0.0,
+  "strengths": ["Specific evidence-based strength"],
+  "weaknesses": ["Specific evidence-based weakness"],
+  "missing_concepts": ["Important concept not covered"],
+  "improved_answer": "A concise and technically correct model answer.",
+  "verdict": "needs_improvement"
+}}
+
+All five scores must be numeric values between 0 and 10.
+Do not return null.
+Do not omit any required key.
+Strengths and weaknesses must each contain 1-3 specific items.
+Missing concepts must be an array, even when empty.
+The improved answer must not exceed 300 words.
+
+The scores reflect answer quality only. They do not predict
+hiring outcomes or guarantee interview success.
+
+Evaluate the candidate's answer now and return the JSON object:
 {{"""
 
 
-# ── RAG-grounded question generation ─────────────────────────────────────────
+# ── RAG-grounded question generation ──────────────────────────────────────────
 
 def build_rag_question_generation_prompt(
     *,
