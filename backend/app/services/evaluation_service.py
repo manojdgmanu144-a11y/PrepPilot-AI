@@ -1,11 +1,13 @@
+
 """
 Answer evaluation service.
 
 Routing logic:
-  AI_MOCK_MODE=true  → mock_ai.get_mock_evaluation()        [labelled as mock]
-  AI_MOCK_MODE=false → Granite via GraniteClient.generate() [real IBM output]
+  AI_MOCK_MODE=true  -> mock_ai.get_mock_evaluation()
+  AI_MOCK_MODE=false -> Granite via GraniteClient.generate_async()
 """
 from __future__ import annotations
+
 import logging
 from typing import Any
 
@@ -16,7 +18,13 @@ from app.utils.json_repair import parse_json_safe
 
 logger = logging.getLogger(__name__)
 
-VALID_VERDICTS = {"excellent", "good", "needs_improvement", "incomplete"}
+VALID_VERDICTS = {
+    "excellent",
+    "good",
+    "needs_improvement",
+    "incomplete",
+}
+
 RUBRIC_KEYS = {
     "technical_correctness",
     "relevance",
@@ -42,26 +50,16 @@ async def evaluate_answer(
     target_role: str,
 ) -> dict[str, Any]:
     """
-    Evaluate a candidate's answer.
+    Evaluate a candidate's interview answer.
 
-    Returns:
-        {
-            "scores": {technical_correctness, relevance, ...},
-            "overall_score": float,
-            "strengths": [...],
-            "weaknesses": [...],
-            "missing_concepts": [...],
-            "improved_answer": str,
-            "verdict": str,
-            "mock_mode": bool,
-            "model_id": str | None,
-        }
-
-    Note: scores reflect answer quality only and do not predict hiring outcomes.
+    Returns scores, feedback, an improved answer, verdict,
+    mock mode status, and the Granite model ID.
     """
+
+    # Handle empty answers without calling Granite.
     if not candidate_answer.strip():
         return {
-            "scores": {k: 0.0 for k in RUBRIC_KEYS},
+            "scores": {key: 0.0 for key in RUBRIC_KEYS},
             "overall_score": 0.0,
             "strengths": [],
             "weaknesses": ["No answer was provided."],
@@ -72,16 +70,22 @@ async def evaluate_answer(
             "model_id": None,
         }
 
+    # Preserve existing mock-mode behaviour.
     if get_settings().ai_mock_mode:
-        logger.info("AI_MOCK_MODE=true — returning mock evaluation")
+        logger.info("AI_MOCK_MODE=true - returning mock evaluation")
+
         result = get_mock_evaluation()
         result.pop("_mock", None)
         result["mock_mode"] = True
         result["model_id"] = None
+
         return result
 
-    # ── Live IBM Granite path ────────────────────────────────────────────────
-    from app.core.granite_client import get_granite_client, GraniteError
+    # Live IBM Granite evaluation.
+    from app.core.granite_client import (
+        get_granite_client,
+        GraniteError,
+    )
 
     prompt = build_evaluation_prompt(
         question=question,
@@ -94,35 +98,91 @@ async def evaluate_answer(
     client = get_granite_client()
     raw = await client.generate_async(prompt)
 
+    # Parse Granite JSON response.
     try:
         parsed = parse_json_safe(raw)
-    except (ValueError, Exception) as exc:
-        logger.error("Failed to parse Granite evaluation response: %s | raw[:300]=%s", exc, raw[:300])
+    except Exception as exc:
+        logger.error(
+            "Failed to parse Granite evaluation response: %s | raw[:300]=%s",
+            exc,
+            raw[:300],
+        )
         raise GraniteError(
             "Granite returned a response that could not be parsed. Please try again."
         ) from exc
 
-    # Unwrap: Granite sometimes wraps the evaluation object in a list
+    # Granite sometimes wraps the evaluation object in a list.
     if isinstance(parsed, list):
         if parsed and isinstance(parsed[0], dict):
-            logger.info("Granite evaluation wrapped in list — extracting first element")
+            logger.info(
+                "Granite evaluation wrapped in list - extracting first element"
+            )
             parsed = parsed[0]
         else:
-            raise GraniteError("Granite returned an unexpected format (expected a JSON object).")
+            raise GraniteError(
+                "Granite returned an unexpected format (expected a JSON object)."
+            )
 
     if not isinstance(parsed, dict):
         raise GraniteError(
-            f"Granite returned an unexpected format (expected a JSON object, got {type(parsed).__name__})."
+            "Granite returned an unexpected evaluation format."
         )
 
-    # Normalise scores
-    raw_scores = parsed.get("scores", {}) or {}
-    scores = {k: _clamp(raw_scores.get(k, 5.0)) for k in RUBRIC_KEYS}
+    # Validate the scores object.
+    raw_scores = parsed.get("scores")
+
+    if not isinstance(raw_scores, dict):
+        logger.error("Granite evaluation is missing the scores object.")
+        raise GraniteError(
+            "Granite evaluation is missing a valid scores object. Please retry."
+        )
+
+    missing_keys = RUBRIC_KEYS - raw_scores.keys()
+
+    if missing_keys:
+        logger.error(
+            "Granite evaluation missing score fields: %s. Returned fields: %s",
+            sorted(missing_keys),
+            sorted(raw_scores.keys()),
+        )
+        raise GraniteError(
+            "Granite evaluation is incomplete. Missing scores: "
+            + ", ".join(sorted(missing_keys))
+        )
+
+    # Validate every score.
+    scores: dict[str, float] = {}
+
+    for key in RUBRIC_KEYS:
+        value = raw_scores[key]
+
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise GraniteError(
+                f"Granite returned an invalid numeric score for {key}."
+            )
+
+        numeric_value = float(value)
+
+        if not 0.0 <= numeric_value <= 10.0:
+            raise GraniteError(
+                f"Granite returned an out-of-range score for {key}."
+            )
+
+        scores[key] = numeric_value
+
+    # Calculate overall score from the five validated dimensions.
     overall = round(sum(scores.values()) / len(scores), 1)
 
+    logger.info(
+        "Granite evaluation validated successfully. Scores: %s | Overall: %.1f",
+        scores,
+        overall,
+    )
+
+    # Validate or infer verdict.
     verdict = str(parsed.get("verdict", "good")).lower()
+
     if verdict not in VALID_VERDICTS:
-        # Infer from score
         if overall >= 8:
             verdict = "excellent"
         elif overall >= 6:
@@ -132,13 +192,28 @@ async def evaluate_answer(
         else:
             verdict = "incomplete"
 
+    # Return the validated evaluation.
     return {
         "scores": scores,
-        "overall_score": float(parsed.get("overall_score", overall)),
-        "strengths": parsed.get("strengths", []) if isinstance(parsed.get("strengths"), list) else [],
-        "weaknesses": parsed.get("weaknesses", []) if isinstance(parsed.get("weaknesses"), list) else [],
-        "missing_concepts": parsed.get("missing_concepts", []) if isinstance(parsed.get("missing_concepts"), list) else [],
-        "improved_answer": str(parsed.get("improved_answer", "")).strip(),
+        "overall_score": overall,
+        "strengths": (
+            parsed.get("strengths", [])
+            if isinstance(parsed.get("strengths"), list)
+            else []
+        ),
+        "weaknesses": (
+            parsed.get("weaknesses", [])
+            if isinstance(parsed.get("weaknesses"), list)
+            else []
+        ),
+        "missing_concepts": (
+            parsed.get("missing_concepts", [])
+            if isinstance(parsed.get("missing_concepts"), list)
+            else []
+        ),
+        "improved_answer": str(
+            parsed.get("improved_answer", "")
+        ).strip(),
         "verdict": verdict,
         "mock_mode": False,
         "model_id": get_settings().granite_model_id,
